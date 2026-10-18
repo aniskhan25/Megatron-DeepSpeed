@@ -1,7 +1,8 @@
 #!/bin/bash
 
 # --- 1. Templatized SLURM Header ---
-#SBATCH -A gen150
+# The project account comes from the SBATCH_ACCOUNT environment variable, which
+# sbatch reads itself: export SBATCH_ACCOUNT=<your project> before submitting.
 #SBATCH -J {{MODEL_SIZE}}-{{RUN_TYPE}}-nbs{{NUM_BATCHES}}
 #SBATCH -o logs/job_%j_pp{{PP_SIZE}}_ep{{EP_PARALLEL_SIZE}}_{{MOE_TYPE}}_ckpt_{{ACTIVATION_CHECKPOINT}}_planner_{{RUN_PLANNER}}/a-xmoe-{{RUN_TYPE}}-%j.o
 #SBATCH -e logs/job_%j_pp{{PP_SIZE}}_ep{{EP_PARALLEL_SIZE}}_{{MOE_TYPE}}_ckpt_{{ACTIVATION_CHECKPOINT}}_planner_{{RUN_PLANNER}}/a-xmoe-{{RUN_TYPE}}-%j.e
@@ -377,16 +378,16 @@ fi
 
 
 # ================================================== Setup Moving Cache to prevent IO =============================================================
-# # export TRITON_DISABLE_CACHE=1
-# # export TRITON_CACHE_DIR="/lustre/orion/gen150/scratch/zixianw4/.triton/cache/"
-# TMP_TRITON_DIR="/tmp/triton_cache_${SLURM_JOB_ID}"
-# TRITON_CACHE_DIR="/tmp/triton_cache_${SLURM_JOB_ID}"
-# mkdir -p ${TRITON_CACHE_DIR}
-PERSISTENT_TRITON_CACHE="/lustre/orion/gen150/scratch/zixianw4/.triton/cache"
+# Each node compiles its Triton kernels into a per-job cache in /tmp. To reuse
+# kernels compiled by earlier jobs, set XMOE4D_TRITON_CACHE to a directory of your
+# own that holds a Triton cache; it is copied to every node before training.
+PERSISTENT_TRITON_CACHE="${XMOE4D_TRITON_CACHE:-}"
 TMP_TRITON_DIR="/tmp/triton_cache_${SLURM_JOB_ID}"
 export TRITON_CACHE_DIR="${TMP_TRITON_DIR}"
 
-if [[ "${PROFILING_SKIP_CACHE_WARM}" != "1" ]]; then
+if [[ -z "${PERSISTENT_TRITON_CACHE}" || ! -d "${PERSISTENT_TRITON_CACHE}" ]]; then
+    echo "--- No XMOE4D_TRITON_CACHE directory: Triton kernels compile in the first iterations ---"
+elif [[ "${PROFILING_SKIP_CACHE_WARM}" != "1" ]]; then
     echo "--- Warming Triton cache on all nodes at: $(date '+%F %T') ---"
     srun -N ${NODES} -n ${NODES} --ntasks-per-node=1 \
         bash cache_setup.sh ${PERSISTENT_TRITON_CACHE} ${TMP_TRITON_DIR}

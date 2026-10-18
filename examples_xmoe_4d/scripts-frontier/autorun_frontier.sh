@@ -252,6 +252,12 @@ if [ ! -f "$TEMPLATE_FILE" ]; then
     exit 1
 fi
 
+# sbatch takes the project account from SBATCH_ACCOUNT; the template does not name one.
+if [ -z "${SBATCH_ACCOUNT:-}" ]; then
+    echo "ERROR: set SBATCH_ACCOUNT to your Slurm project before submitting, e.g. export SBATCH_ACCOUNT=abc123" >&2
+    exit 1
+fi
+
 # --- LAUNCH PIPELINE PARALLEL (PP) RUNS ---
 echo
 echo "------------------------------------------------"
