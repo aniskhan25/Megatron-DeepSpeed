@@ -1423,7 +1423,10 @@ def train(forward_step_func, model, optimizer, opt_param_scheduler,
                 done_cuda, op=torch.distributed.ReduceOp.MAX)
             done = done_cuda.item()
             if done:
-                if not saved_checkpoint:
+                # The same guard the exit-interval branch below carries: with
+                # --exit-duration-in-mins reached and no --save, get_checkpoint_name(None)
+                # raised TypeError on all ranks at exit.
+                if args.save and not saved_checkpoint:
                     save_checkpoint_and_time(iteration, model, optimizer,
                                              opt_param_scheduler)
                 print_datetime('exiting program after {} minutes'.format(train_time))
