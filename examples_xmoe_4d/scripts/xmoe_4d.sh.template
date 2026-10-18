@@ -133,6 +133,11 @@ export UNEVEN_PP=$UNEVEN_PP
 export TRANSFORMERS_OFFLINE=1
 export HF_DATASETS_OFFLINE=1
 export TORCH_EXTENSIONS_DIR=$PWD/deepspeed
+# A job killed while one of its ranks held torch's JIT build lock (file_baton) leaves a 0-byte
+# "lock" file behind, and every later job that shares this extensions dir (or Megatron's in-tree
+# fused-kernel build dir) then waits forever in file_baton.wait before its first step. A full
+# build takes minutes, so a lock older than 20 minutes is stale: remove it before the launch.
+find "$PWD/deepspeed" "$PWD/../../megatron/fused_kernels/build" -maxdepth 2 -name lock -mmin +20 -print -delete 2>/dev/null || true
 export HF_HOME=$PWD/hfdata
 export OMP_NUM_THREADS=1
 
