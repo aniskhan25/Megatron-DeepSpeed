@@ -85,10 +85,11 @@ fi
 # memory model does NOT account for: the HIP/CUDA context, RCCL buffers,
 # hipBLASLt/Triton scratch, and caching-allocator block rounding.
 #
-# 3.5 GiB (vs 2.5 on Frontier) — deliberately more conservative here, because this
-# path targets UNKNOWN hardware where allocator behaviour has not been calibrated.
-# Lower it once you have validated predicted-vs-actual memory on your machine
-# (analyze_memory.py prints that table after every run).
+# 1.5 GiB by default (2.5 on Frontier). analyze_memory.py reports torch's reserved
+# memory, which leaves out the CUDA context, NCCL buffers and cuBLAS workspaces
+# (about 4.5 GiB per rank on an A100-40GB), so raise the reserve, for example
+# PLANNER_MEMORY_HEADROOM_GB=4.5, if a planned layout runs out of memory.
+# analyze_memory.py prints predicted against actual memory after every run.
 PLANNER_MEMORY_HEADROOM_GB="${PLANNER_MEMORY_HEADROOM_GB:-1.5}"
 
 echo "MICRO_BATCH_SIZE: $BATCH_SIZE"
@@ -393,6 +394,7 @@ XMOE4D_PROPAGATE_VARS=(
     NCCL_TIMEOUT NCCL_TIMEOUT_MS TORCH_NCCL_BLOCKING_WAIT
     TORCH_NCCL_ASYNC_ERROR_HANDLING NCCL_ASYNC_ERROR_HANDLING
     PYTORCH_CUDA_ALLOC_CONF NCCL_DEBUG
+    USE_TRITON_GROUPGEMM USE_AITER_GROUPGEMM
 )
 
 gpus_per_node=$(( TOTAL_GPUS / NODES ))

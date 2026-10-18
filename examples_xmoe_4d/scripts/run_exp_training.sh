@@ -17,7 +17,7 @@
 #   ./run_exp_training.sh training <BASELINE>     [--gpus N]
 #   ./run_exp_training.sh profiling_cache X-MoE-4D   [--gpus N]
 #
-#   --gpus N    total GPU budget (default: 16; loss_validate defaults to 8 = one node).
+#   --gpus N    total GPU budget (default: 16; env_validate and loss_validate default to 8 = one node).
 #               Must be a multiple of --gpus-per-node.
 #   --gpus-per-node G   (default: 8)
 #
@@ -171,7 +171,8 @@ case "$MODE" in
 esac
 
 # Mode-specific GPU default: only when the user did not say --gpus.
-if [ "$MODE" = "loss_validate" ] && [ "$GPUS_EXPLICIT" -eq 0 ]; then
+# env_validate is the one-node quick start, so it takes the one-node default too.
+if { [ "$MODE" = "loss_validate" ] || [ "$MODE" = "env_validate" ]; } && [ "$GPUS_EXPLICIT" -eq 0 ]; then
     GPUS="$LOSS_GPUS"
 fi
 
@@ -212,6 +213,9 @@ require_gpus_for_model() {
 }
 
 # ---------------------------------------------------------------------------
+# Exit status of the script: the status of the last failed run, 0 if every run passed.
+RUN_STATUS=0
+
 mint_job_id() {
     local jid; jid=$(date +%s)
     while compgen -G "logs/job_${jid}_*" > /dev/null; do jid=$((jid + 1)); done
@@ -249,7 +253,9 @@ render_and_run() {
         "$TEMPLATE_FILE" > "$temp_script"
 
     bash "$temp_script" 2>&1 | tee "$o_file"
-    return "${PIPESTATUS[0]}"
+    local rc="${PIPESTATUS[0]}"
+    [ "$rc" -eq 0 ] || RUN_STATUS="$rc"
+    return "$rc"
 }
 
 derive_checkpoint_flags() {
@@ -439,6 +445,7 @@ main_results)
         fi
     done
     echo; echo "main_results summary: ${okc}/${n} completed, ${failc} failed."
+    [ "$failc" -eq 0 ] || RUN_STATUS=1
     ;;
 
 *)
@@ -447,4 +454,9 @@ main_results)
 esac
 
 echo
-echo "Done."
+if [ "$RUN_STATUS" -eq 0 ]; then
+    echo "Done."
+else
+    echo "Done, with a failed run (exit status ${RUN_STATUS})."
+fi
+exit "$RUN_STATUS"
