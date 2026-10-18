@@ -21,6 +21,10 @@ except:
     HAVE_PERSIST_LAYER_NORM = False
 
 from apex.normalization.fused_layer_norm import FusedLayerNormAffineFunction
+try:  # the mixed-dtype kernel, for an fp32 input normalized with bf16 parameters
+    from apex.normalization.fused_layer_norm import FusedLayerNormAffineMixedDtypesFunction
+except ImportError:  # an apex without it: the same-dtype path below is kept
+    FusedLayerNormAffineMixedDtypesFunction = None
 
 
 global fused_layer_norm_cuda
@@ -85,6 +89,11 @@ class MixedFusedLayerNorm(torch.nn.Module):
               "This warning should only be triggered in the FusedLayerNorm unit tests.")
         return F.layer_norm(input, self.normalized_shape, weight, self.bias, self.eps)
     # print (f'[fused_layer_norm.py] {input.dtype=}, {weight.dtype=}, {self.bias.dtype=}, {self.normalized_shape=}, {self.eps=}')
+    if input.dtype != weight.dtype and FusedLayerNormAffineMixedDtypesFunction is not None:
+        # With --fp32-residual-connection and bf16 parameters the input is fp32 and the weight is bf16, and the
+        # same-dtype kernels below raise "expected scalar type Float but found BFloat16". The mixed-dtype kernel
+        # normalizes in fp32 and returns the weight's dtype, as apex's MixedFusedLayerNorm does.
+        return FusedLayerNormAffineMixedDtypesFunction.apply(input, weight, self.bias, self.normalized_shape, self.eps, self.mem_efficient_ln)
     if self.no_persist_layer_norm:
         # Apex does not have versions yet (https://github.com/NVIDIA/apex/pull/1648), so we need to inspect 
         # the function manually on whether the extra arg introduced in https://github.com/NVIDIA/apex/pull/1715 exists yet
