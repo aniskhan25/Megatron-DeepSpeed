@@ -125,6 +125,9 @@ mkdir -p "$TEMP_DIR"
 # Pull --model-size out of the argument list wherever it appears, so the
 # positional grammar below (MODE, MODEL, then the X-MoE-4D option words) is
 # unchanged and every existing invocation keeps working.
+# Any other option is an error: this launcher has a fixed layout, and an option
+# such as --gpus (from scripts/run_exp_training.sh) would otherwise be read as a
+# positional word and silently ignored.
 # ---------------------------------------------------------------------------
 MODEL_SIZE_SEL=""
 _ARGV=()
@@ -132,6 +135,10 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --model-size)   MODEL_SIZE_SEL="${2:-}"; shift 2 ;;
         --model-size=*) MODEL_SIZE_SEL="${1#*=}"; shift ;;
+        -h|--help)      usage ;;
+        -*)             echo "ERROR: unknown option '$1'. This launcher has a fixed layout and takes only --model-size;" >&2
+                        echo "       --gpus and --gpus-per-node are options of scripts/run_exp_training.sh (torchrun)." >&2
+                        exit 1 ;;
         *)              _ARGV+=("$1"); shift ;;
     esac
 done
