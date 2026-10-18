@@ -312,15 +312,25 @@ class GPTModelPipe(PipelineModule,MegatronModule):
                                             embedding_weights_in_fp32=args.embedding_weights_in_fp32,
                                             tied_weight_attr='word_embeddings_weight'))
 
+        # Per-layer expert counts, mirroring the non-pipe ParallelTransformer: a single-entry
+        # num_experts list is replicated per expert-interval slot, then the expert_interval rule
+        # (1-indexed layer numbers) picks each layer's count. Without this the pipe model builds
+        # MoE at EVERY layer and ignores --expert-interval and a per-slot --num-experts list.
+        _experts_per_slot = list(args.num_experts)
+        if len(_experts_per_slot) == 1:
+            _experts_per_slot = _experts_per_slot * (args.num_layers // args.expert_interval)
         for layer_idx in range(args.num_layers):
+            layer_num = layer_idx + 1
+            if layer_num % args.expert_interval == 0:
+                n_e = _experts_per_slot[(layer_num - 1) // args.expert_interval]
+            else:
+                n_e = 1
             self.specs.append(
                 LayerSpec(ParallelTransformerLayerPipe,
                     config,
                     layer_number=layer_idx,
-                    self_attn_mask_type=AttnMaskType.causal, 
-                    
-                    # Zixian: 2025-09-26: Adding num_experts=args.num_experts in PP model init
-                    num_experts=args.num_experts[0], 
+                    self_attn_mask_type=AttnMaskType.causal,
+                    num_experts=n_e,
                     ))
 
         # Final layernorm after transformer layers
