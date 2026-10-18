@@ -1,68 +1,119 @@
 # X-MoE-4D Training Examples
 
-End-to-end launch pipeline for training X-MoE-4D / X-MoE models on Frontier
-(AMD MI250X) and on portable Triton-only deployments (incl. NVIDIA). All
-submissions are driven from one script — [`scripts-frontier/autorun_frontier.sh`](scripts-frontier/autorun_frontier.sh)
-— which fans out SLURM jobs from a small set of associative maps. To
-reproduce a specific experiment, uncomment the matching map entry and run
-the script.
+End-to-end launch pipeline for training X-MoE-4D and the baselines (X-MoE,
+DeepSpeed-MoE, DeepSpeed-TED, Tutel). There are two launch paths with the same
+modes and the same model registry:
+
+- `scripts-frontier/`: Slurm and `srun`, tested on Frontier (AMD MI250X).
+- `scripts/`: `torchrun` over ssh, for machines without Slurm, tested on AWS
+  p4d nodes (NVIDIA A100-40GB). Multi-node needs `scripts/hostfile` and
+  `scripts/env.sh` (see `hostfile.example`, `env.sh.example` and
+  [`x-moe-docs/aws-multinode-guide.md`](https://github.com/Supercomputing-System-AI-Lab/X-MoE/blob/X-MoE-4D/x-moe-docs/aws-multinode-guide.md)).
+
+Each path has two launchers: `run_exp_training.sh` takes one command per
+experiment, and `autorun_frontier.sh` (`autorun.sh` for torchrun) submits every
+entry of its configuration maps.
 
 ## Table of contents
 
-1. [Quick start — running experiments](#1-quick-start--running-experiments)
-2. [Configuration maps](#2-configuration-maps)
+0. [Before the first run](#0-before-the-first-run)
+1. [One-command launcher: run_exp_training.sh](#1-one-command-launcher-run_exp_trainingsh)
+2. [Map-driven launcher: autorun_frontier.sh and its configuration maps](#2-map-driven-launcher-autorun_frontiersh-and-its-configuration-maps)
 3. [Execution flow under the hood](#3-execution-flow-under-the-hood)
-4. [Run modes: profiling cache vs. planner-guided](#4-run-modes-profiling-cache-vs-planner-guided)
+4. [Minimax planner execution](#4-minimax-planner-execution)
 5. [Analyzing results](#5-analyzing-results)
 
 ---
 
-## 1. Quick start — running experiments
+## 0. Before the first run
 
-All experiments live as (commented) entries inside
-[`scripts-frontier/autorun_frontier.sh`](scripts-frontier/autorun_frontier.sh).
-To reproduce one, **uncomment the relevant lines** and run:
+- **Data.** Build the sample dataset once: `cd data && bash prepare_data_ae.sh`.
+- **Slurm account (Frontier).** The template does not name a project. Export
+  yours before submitting: `export SBATCH_ACCOUNT=<your project>`. Both
+  Frontier launchers stop with a message when it is unset.
+- **Triton cache (optional).** Each node compiles its Triton kernels into a
+  per-job cache in `/tmp`, which costs some minutes in the first iterations. To
+  reuse kernels of earlier jobs, set `XMOE4D_TRITON_CACHE` to a directory of your
+  own that holds a Triton cache; the template copies it to every node.
+- **Planner profiles.** Planner-guided runs (`yes-planner`) read per-layer timings
+  from `planner_profiling_cache/`. The timings measured on Frontier ship in
+  `scripts-frontier/planner_profiling_cache_mi250x/`; on Frontier copy them with
+  `cp -r planner_profiling_cache_mi250x planner_profiling_cache`. On any other
+  GPU, measure them first with `run_exp_training.sh profiling_cache X-MoE-4D`
+  ([Section 4.1](#41-one-time-offline-profiling)).
+
+## 1. One-command launcher: run_exp_training.sh
 
 ```bash
-cd Megatron-DeepSpeed-X-MoE/examples_xmoe_4d/scripts-frontier
-bash autorun_frontier.sh
+cd Megatron-DeepSpeed-X-MoE/examples_xmoe_4d/scripts-frontier   # or scripts/ for torchrun
+./run_exp_training.sh env_validate
 ```
 
-The script walks three maps and submits one `sbatch` per configuration.
-As shipped, a single demo is active — **63B X-MoE-4D on 64 GPUs with ELM-PP
-planner + dynamic layer-wise activation checkpointing**:
+| Mode | What it runs |
+|---|---|
+| `env_validate` | X-MoE 10B on one node (8 GPUs), PP 2 and EP 4, 10 iterations: checks the environment and compiles the kernels. |
+| `training X-MoE-4D [VARIANT] [PLANNER]` | one X-MoE-4D run. `VARIANT` is `SeqGEMM` (default), `PrimusGroupGEMM` or `TritonGroupGEMM`; `PLANNER` is `yes_planner` (default: planner, uneven pipeline, per-layer checkpointing) or `no_planner` (even pipeline, every layer checkpointed). |
+| `training <BASELINE>` | one baseline run: `X-MoE`, `DS-MoE`, `DS-TED` or `DS-Tutel`. |
+| `main_results` | the five headline runs: X-MoE-4D with and without the planner, X-MoE, DS-MoE and DS-Tutel. |
+| `loss_validate` | X-MoE-4D against X-MoE on the 10B model, for a convergence check. |
+| `profiling_cache X-MoE-4D` | the one-layer profiling runs that write the planner profiles. |
+
+The two copies differ in their defaults:
+
+| | `scripts-frontier/` (Slurm) | `scripts/` (torchrun) |
+|---|---|---|
+| Model | `--model-size 50B` or `63B` (default 63B) | `--model-size 10B`, `21B`, `25B`, `50B` or `63B` (default 21B) |
+| GPUs | fixed layout: 32 GPUs, PP 4, EP 8 | `--gpus N` (default 16; `env_validate` and `loss_validate` default to 8) and `--gpus-per-node G` (default 8) |
+| Global batch | 1024 | `GLOBAL_BATCH` (default 128; the paper uses 1024) |
+| Runs | independent Slurm jobs, which may run at the same time | one after another on the same GPUs |
+
+The first run of each configuration compiles kernels, which can add about ten
+minutes. Each launcher prints `Done.` and returns 0 only when every run it
+started succeeded.
+
+## 2. Map-driven launcher: autorun_frontier.sh and its configuration maps
+
+All map entries in
+[`scripts-frontier/autorun_frontier.sh`](scripts-frontier/autorun_frontier.sh)
+are commented out as shipped, so the script submits nothing until you uncomment
+an entry. To run the 63B X-MoE-4D example on 64 GPUs with the ELM-PP planner and
+per-layer activation checkpointing, uncomment these two lines and run the script:
 
 ```bash
 PP_STRATEGY_MAP["8:64"]="4:8"
 PP_BATCH_MAP["8:64"]=" 1:256:15:X-MOE-4D:63B:dynamic-ckpt:1:uneven:yes-planner "
 ```
 
-All other entries are commented templates you can selectively enable.
+```bash
+cd Megatron-DeepSpeed-X-MoE/examples_xmoe_4d/scripts-frontier
+bash autorun_frontier.sh
+```
+
+The script walks the maps of Sections 2.1 to 2.3 and submits one `sbatch` per configuration.
 
 ### Prerequisites before running a planner-guided job
 
 The ELM-PP planner (`yes-planner` / `yes-planner-membal`) is a cache
-**consumer** — it reads per-layer timings from
+**consumer**: it reads per-layer timings from
 `scripts-frontier/planner_profiling_cache/`. Before you can run a
-planner-guided PP job at a given `(model, ep, mbs)` triple, that cache
+planner-guided PP job at a given model shape and micro-batch size, that cache
 entry must exist. The autorun script checks for the expected filename via
 `model_registry.py get_filename` and **silently skips submission** if the
-JSON is missing. Populate the cache first by enabling the matching
-`PROFILE_MAP` entry and running the script (see [Section 4.1](#41-profiling-cache-collection-producer)).
+JSON is missing. Copy the shipped MI250X profiles (Section 0) or populate the
+cache by enabling the matching `PROFILE_MAP` entry
+(see [Section 4.1](#41-one-time-offline-profiling)).
 
 ### Minimal reproduction recipes
 
 | Goal | What to uncomment | Notes |
 |---|---|---|
-| X-MoE-4D 63B baseline run (the demo as shipped) | the two `8:64` lines above | Requires 63B profile cache present. |
+| X-MoE-4D 63B planner run | the two `8:64` lines above | Requires the 63B planner profiles (Section 0). |
 | Populate the profile cache for a new model | one entry in `PROFILE_MAP["1:8:1"]` | Runs mbs = 1..10 on a single 8-GPU node; writes JSONs used by the planner. |
 | Baseline comparison (X-MoE, DeepSpeed-MoE, Tutel, TED) | one entry in `EP_BATCH_MAP` | Flat EP, no planner, no uneven PP. |
 
----
+### Configuration maps
 
-## 2. Configuration maps
-
-Three associative arrays drive submission. Each key encodes the SLURM
+Four associative arrays drive submission. Each key encodes the SLURM
 resource shape; each value is a colon-delimited run spec. Space-separated
 run specs within a single map value submit multiple jobs against the same
 node budget.
@@ -173,7 +224,7 @@ are the single boundary at which planner decisions cross into Megatron —
 downstream pipeline partitioning and per-layer checkpoint placement key
 off those arguments.
 
-### 3.3 Planner internals — [`deepspeed/moe/planner/`](../../deepspeed/moe/planner)
+### 3.3 Planner internals — [`deepspeed/moe/planner/`](https://github.com/Supercomputing-System-AI-Lab/X-MoE/tree/X-MoE-4D/deepspeed/moe/planner)
 
 - `memory_calculator.py` — `MemoryPredictor`: per-layer activation /
   weight / optimizer-state estimates for candidate `(mbs, pp, tp, ep, ckpt)`
@@ -191,7 +242,7 @@ JSONs — no re-profiling at plan time.
 
 ### 4.1 One-time Offline Profiling
 
-Purpose: measure per-layer `T_gemm` and `T_comm` once per `(model, 
+Purpose: measure per-layer `T_gemm` and `T_comm` once per `(model,
 mbs)`, so the planner can cost candidate partitions analytically.
 
 Pipeline:
@@ -201,9 +252,12 @@ Pipeline:
    DeepSpeed emits per-module timer lines into the log.
 3. Training runs for the configured number of iterations.
 4. `utils/analyze_log.py --profiling` parses the merged log and writes
-   a JSON into `planner_profiling_cache/` keyed by
-   `(model_size, nodes, total_gpus, mbs)`. `RUN_PLANNER` is held at
-   `false` so no consumer path runs during cache population.
+   a JSON into `planner_profiling_cache/` named
+   `N{nodes}_n{gpus}_d{hidden}_e{experts}_f{expert hidden}_k{top-k}_s{sequence}_b{mbs}_profile.json`
+   (`utils/model_registry.py get_filename`). The name does not include the
+   number of layers, so one profile serves every depth of a model family.
+   `RUN_PLANNER` is held at `false` so no consumer path runs during cache
+   population.
 
 ### 4.2 Planner-guided training (consumer)
 
