@@ -768,7 +768,11 @@ def train_step(forward_step_func, data_iterator,
     # Update learning rate.
     if args.deepspeed:
         skipped_iter = 0
-        grad_norm = None
+        # The engine caches the norm its optimizer clipped with at step(); reading it changes no arithmetic.
+        try:
+            grad_norm = model[0].get_global_grad_norm()
+        except Exception:
+            grad_norm = None
         num_zeros_in_grad = None
         
         loss_reduced = {}
