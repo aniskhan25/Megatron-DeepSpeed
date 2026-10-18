@@ -666,11 +666,14 @@ def _add_network_size_args(parser):
     group.add_argument('--embedding-weights-in-fp32', action='store_true',
                        help='Cast word embedding weights to fp32 before embedding fwd.'),
     group.add_argument('--use-uneven-all-to-all', action='store_true',
-                       help='Cast word embedding weights to fp32 before embedding fwd.'),
+                       help='Dispatch and combine MoE tokens with all-to-all of uneven sizes, '
+                       'without padding to the expert capacity. Required by --use-pft.'),
     group.add_argument('--use-rbd', action='store_true',
-                       help='Cast word embedding weights to fp32 before embedding fwd.'),
+                       help='Use redundancy-bypassing dispatch: send one copy of a token per '
+                       'destination node across nodes and copy it to its experts inside the node. '
+                       'Requires --use-pft and --use-uneven-all-to-all.'),
     group.add_argument('--rbd-mesh-size', type=int, default=8,
-                       help='local size.')
+                       help='Number of ranks of one node for --use-rbd.')
     group.add_argument('--master-addr', type=str, help='Master address provided as input')
     return parser
 
@@ -927,11 +930,14 @@ def _add_training_args(parser):
     group.add_argument('--use-tutel', action='store_true',
                        help='Use Tutel optimization for MoE')
     group.add_argument('--use-pft', action='store_true',
-                       help='Use Tutel optimization for MoE')
+                       help='Use padding-free token buffers (PFT) in the MoE layer. '
+                       'Requires --use-uneven-all-to-all.')
     group.add_argument('--use-groupedGEMM', action='store_true',
-                       help='Use groupedGEMM for MoE')
+                       help='Run the local experts as one grouped GEMM: the Triton kernel with '
+                       '--use-triton, Primus-Turbo otherwise (with USE_AITER_GROUPGEMM=True).')
     group.add_argument('--use-triton', action='store_true',
-                       help='Use groupedGEMM from triton for MoE')
+                       help='With --use-groupedGEMM, use the Triton grouped GEMM '
+                       '(deepspeed/moe/triton_groupgemm.py).')
     group.add_argument('--use-tutel-moe', action='store_true',
                        help='Use Tutel MoE')
     group.add_argument('--inference', action='store_true',
@@ -1128,7 +1134,9 @@ def _add_distributed_args(parser):
                         help="use tensor parallelism for expert layers in MoE")
     group.add_argument('--enable-expert-sequence-parallelism', action='store_true',
                         default=False,
-                        help="use tensor parallelism for expert layers in MoE")
+                        help="Build the expert-parallel groups over the data-parallel ranks of each "
+                        "tensor-parallel rank (groups._create_expert_data_and_sequence_parallel). "
+                        "Cannot be combined with --enable-expert-tensor-parallelism.")
     group.add_argument('--pipeline-model-parallel-size', type=int, default=1,
                        help='Degree of pipeline model parallelism.')
     group.add_argument('--pipeline-model-parallel-split-rank',
