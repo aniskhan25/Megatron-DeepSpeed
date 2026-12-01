@@ -8,6 +8,9 @@ import statistics
 import json
 import fcntl
 import shutil
+
+# Dense BF16 peak of one GPU, for MFU. One MI250X GCD (Frontier, LUMI-G) peaks at 191.5 TFLOP/s.
+PEAK_TFLOPS_PER_GPU = float(os.environ.get("XMOE_PEAK_TFLOPS", "191.5"))
 import tempfile
 import zipfile
 
@@ -294,7 +297,7 @@ def write_to_xlsx(data, args):
 
     # --- UPDATED: Header with new columns ---
     header = [
-        "Name", "MOE Type", "Model Size", "AVG TFLOPs", "TFLOPs Std Dev", 
+        "Name", "MOE Type", "Model Size", "AVG TFLOPs", "TFLOPs Std Dev", "MFU (%)",
         "Activation Checkpointing", "ckpt_interval", 
         "Dynamic Checkpoint", "Uneven PP Partition", # <--- Added here
         "Iterations", "Actual Iterations",
@@ -312,6 +315,7 @@ def write_to_xlsx(data, args):
     main_row_dict = {
         "Name": run_id, "MOE Type": args.moe_type, "Model Size": args.model_size,
         "AVG TFLOPs": f"{data['avg_tflops']:.2f}", "TFLOPs Std Dev": f"{data['tflops_std_dev']:.2f}",
+        "MFU (%)": f"{100 * data['avg_tflops'] / PEAK_TFLOPS_PER_GPU:.2f}",
         "Activation Checkpointing": args.activation_checkpointing,
         "ckpt_interval": args.checkpoint_interval,
         "Dynamic Checkpoint": args.dynamic_checkpoint,      # <--- Added value
@@ -593,6 +597,7 @@ def main():
         print(f"{'Actual ran iterations:':<{align_width}} {analysis_results['matched_iterations']}")
         print(f"{'Average TFLOPs:':<{align_width}} {analysis_results['avg_tflops']:.2f}")
         print(f"{'TFLOPs Standard Deviation:':<{align_width}} {analysis_results['tflops_std_dev']:.2f}")
+        print(f"{'MFU (%):':<{align_width}} {100 * analysis_results['avg_tflops'] / PEAK_TFLOPS_PER_GPU:.2f}  (peak {PEAK_TFLOPS_PER_GPU} TFLOP/s per GPU)")
         print(f"{'Average samples/sec:':<{align_width}} {analysis_results['avg_samples']:.3f}")
         print(f"{'Average elapsed time per iteration (ms):':<{align_width}} {analysis_results['avg_elapsed']:.1f}")
         print(f"{'Average 1st a2a time per layer (ms):':<{align_width}} {analysis_results['avg_1st_a2a_per_layer']:.2f}")

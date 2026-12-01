@@ -78,3 +78,13 @@ examples_xmoe_4d/scripts-frontier/planner_profiling_cache
 examples_xmoe_4d/scripts-frontier/output
 examples_xmoe_4d/scripts-frontier/temp_slurm
 examples_xmoe_4d/scripts-frontier/temp_ds_json
+# LUMI launcher outputs (same as scripts-frontier)
+examples_xmoe_4d/scripts-lumi/logs
+examples_xmoe_4d/scripts-lumi/output
+examples_xmoe_4d/scripts-lumi/results
+examples_xmoe_4d/scripts-lumi/temp_ds_json
+examples_xmoe_4d/scripts-lumi/temp_slurm
+examples_xmoe_4d/scripts-lumi/checkpoint
+examples_xmoe_4d/scripts-lumi/planner_profiling_cache
+examples_xmoe_4d/scripts-lumi/deepspeed
+examples_xmoe_4d/scripts-lumi/hfdata

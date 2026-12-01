@@ -1,0 +1,661 @@
+#!/bin/bash
+
+# --- 1. Templatized SLURM Header ---
+# The project account comes from the SBATCH_ACCOUNT environment variable, which
+# sbatch reads itself: export SBATCH_ACCOUNT=<your project> before submitting.
+#SBATCH -J {{MODEL_SIZE}}-{{RUN_TYPE}}-nbs{{NUM_BATCHES}}
+#SBATCH -o logs/job_%j_pp{{PP_SIZE}}_ep{{EP_PARALLEL_SIZE}}_{{MOE_TYPE}}_ckpt_{{ACTIVATION_CHECKPOINT}}_planner_{{RUN_PLANNER}}/a-xmoe-{{RUN_TYPE}}-%j.o
+#SBATCH -e logs/job_%j_pp{{PP_SIZE}}_ep{{EP_PARALLEL_SIZE}}_{{MOE_TYPE}}_ckpt_{{ACTIVATION_CHECKPOINT}}_planner_{{RUN_PLANNER}}/a-xmoe-{{RUN_TYPE}}-%j.e
+#SBATCH -t 0:10:00
+#SBATCH -p {{PARTITION}}
+#SBATCH -N {{NODES}}
+#SBATCH -d singleton
+#SBATCH --ntasks-per-node=8
+#SBATCH --gpus-per-node=8
+#SBATCH --cpus-per-task=7
+#SBATCH --exclusive
+#SBATCH --mem=0
+# [TIMEOUT-SAFE ANALYSIS — added] Ask SLURM to send SIGUSR1 to THIS batch shell (B:)
+# 180s before the walltime, so run_analysis() can run before the job is killed.
+# Requires the backgrounded srun + `wait` in the Launch section below.
+#SBATCH --signal=B:USR1@180
+#a SBATCH -q debug
+#a SBATCH -p extended
+#a --switches=1@00:20:00
+#a --contiguous
+####RUN_LOG_DIR="logs/job_${SLURM_JOB_ID}"
+##SBATCH -o logs/xmoe-{{RUN_TYPE}}-%j.o
+##SBATCH -e logs/xmoe-{{RUN_TYPE}}-%j.e
+
+
+# --- 2. Templatized Variable Definitions ---
+BATCH_SIZE={{BATCH_SIZE}}
+NUM_BATCHES={{NUM_BATCHES}}
+PP_SIZE={{PP_SIZE}}
+EP_PARALLEL_SIZE={{EP_PARALLEL_SIZE}}
+MP_SIZE={{MP_SIZE}}
+NODES={{NODES}}
+TOTAL_GPUS={{TOTAL_GPUS}}
+TRAIN_ITERS={{TRAIN_ITERS}}
+MOE_TYPE="{{MOE_TYPE}}"
+MODEL_SIZE="{{MODEL_SIZE}}"
+RUN_TYPE="{{RUN_TYPE}}"
+PARTITION="{{PARTITION}}"
+ACTIVATION_CHECKPOINT="{{ACTIVATION_CHECKPOINT}}"
+CHECKPOINT_NUM_LAYERS="{{CHECKPOINT_NUM_LAYERS}}"
+DYNAMIC_CHECKPOINT="{{DYNAMIC_CHECKPOINT}}"
+UNEVEN_PP="{{UNEVEN_PP}}"
+RUN_PLANNER="{{RUN_PLANNER}}"
+COLLECT_PROFILING_CACHE="{{COLLECT_PROFILING_CACHE}}"
+ZERO_STAGE={{ZERO}}
+
+
+# ACTIVATION_CHECKPOINT="false"
+# ACTIVATION_CHECKPOINT="true"
+
+echo "MICRO_BATCH_SIZE: $BATCH_SIZE"
+echo "NUM_BATCHES: $NUM_BATCHES"
+echo "PP_SIZE: $PP_SIZE"
+echo "EP_SIZE: $EP_PARALLEL_SIZE"
+echo "MP_SIZE: $MP_SIZE"
+echo "NODES: $NODES"
+echo "TOTAL_GPUS: $TOTAL_GPUS"
+echo "TRAIN_ITERS: $TRAIN_ITERS"
+echo "MOE_TYPE: $MOE_TYPE"
+echo "RUN_TYPE: $RUN_TYPE"
+echo "PARTITION: $PARTITION"
+echo "ACTIVATION_CHECKPOINT: $ACTIVATION_CHECKPOINT"
+echo "CHECKPOINT_NUM_LAYERS: $CHECKPOINT_NUM_LAYERS"
+echo "DYNAMIC_CHECKPOINT: $DYNAMIC_CHECKPOINT"
+echo "UNEVEN_PP: $UNEVEN_PP"
+echo "RUN_PLANNER: $RUN_PLANNER"
+echo "COLLECT_PROFILING_CACHE: $COLLECT_PROFILING_CACHE"
+
+# --- Profiling-cache-collection overrides -----------------------------------
+# When COLLECT_PROFILING_CACHE=true, this run populates planner_profiling_cache/
+# via analyze_log.py --profiling. To produce a clean log for that extraction:
+#   (1) PP_SIZE=1 so the existing PP conditionals select WALL_CLOCK_BREAKDOWN=true
+#       and --no-pipeline-parallel (required for per-module timer lines).
+#   (2) TRITON_DISABLE_CACHE=1 so first-call compile timings are observed.
+#   (3) to_profile=False AND profile_memory=False — the planner cache is built from the
+#       per-module TIMERS only (WALL_CLOCK_BREAKDOWN=true). The kineto trace (traces.json)
+#       and the CUDA memory .pickle are irrelevant to it and are forced OFF in the Launch
+#       section regardless of the manual toggles there.
+#   (4) RUN_PLANNER=false — producer path must not also invoke the consumer,
+#       which would try to read a cache that doesn't exist yet.
+#   (5) Skip the Triton cache warmup (contradicts TRITON_DISABLE_CACHE=1).
+#   (6) Pass --profiling to analyze_log.py so write_profile_json() runs.
+if [[ "$COLLECT_PROFILING_CACHE" == "true" ]]; then
+    RUN_PLANNER="false"
+    PROFILING_SKIP_CACHE_WARM=1
+    ANALYZE_LOG_PROFILING_FLAG="--profiling"
+else
+    PROFILING_SKIP_CACHE_WARM=0
+    ANALYZE_LOG_PROFILING_FLAG=""
+fi
+
+# --- LUMI: container environment. lumi/env.sh sets XMOE_SIF, XMOE_VENV, the network and cache variables;
+# every python below runs inside the container through lumi/xrun. ---
+source "${XMOE_REPO:?source lumi/env.sh in the submitting shell first}/lumi/env.sh"
+XRUN="$XMOE_REPO/lumi/xrun"
+echo "CONTAINER: $XMOE_SIF"
+echo "VENV: $XMOE_VENV"
+$XRUN which python
+
+
+JOB_DIR="logs/job_${SLURM_JOB_ID}_pp{{PP_SIZE}}_ep{{EP_PARALLEL_SIZE}}_{{MOE_TYPE}}_ckpt_{{ACTIVATION_CHECKPOINT}}_planner_{{RUN_PLANNER}}"
+echo "JOB_DIR: {JOB_DIR}"
+
+export DYNAMIC_CHECKPOINT=$DYNAMIC_CHECKPOINT
+export UNEVEN_PP=$UNEVEN_PP
+
+
+# ================================================== Model & Data Setup =============================================================
+# export LD_PRELOAD="/usr/lib64/libcrypto.so /usr/lib64/libssh.so.4 /usr/lib64/libssl.so.1.1"
+export TRANSFORMERS_OFFLINE=1
+export HF_DATASETS_OFFLINE=1
+export TORCH_EXTENSIONS_DIR="${TORCH_EXTENSIONS_DIR:-$PWD/deepspeed}"   # per image, from lumi/env.sh
+# A job killed while one of its ranks held torch's JIT build lock (file_baton) leaves a 0-byte
+# "lock" file behind, and every later job that shares this extensions dir (or Megatron's in-tree
+# fused-kernel build dir) then waits forever in file_baton.wait before its first step. A full
+# build takes minutes, so a lock older than 20 minutes is stale: remove it before the launch.
+find "$TORCH_EXTENSIONS_DIR" "$PWD/../../megatron/fused_kernels/build" -maxdepth 2 -name lock -mmin +20 -print -delete 2>/dev/null || true
+export HF_HOME=$PWD/hfdata
+export OMP_NUM_THREADS=1
+
+export CHECKPOINT_PATH=checkpoint/$(date +%Y-%m-%d)_${SLURM_JOB_ID}_forge_small_dsv2_0.1_warmup
+export VOCAB_FILE=../data/gpt2-vocab.json
+export MERGE_FILE=../data/gpt2-merges.txt
+export DATA_PATH=../data/my-gpt2_text_document
+
+DIR=`pwd`
+mkdir -p logs
+
+# -------------------------------------------------------------------------------------------
+# Get model config
+CONFIG_VARS=$($XRUN python3 ../utils/model_registry.py get_vars --model_size "${MODEL_SIZE}")
+if [ $? -ne 0 ]; then
+    echo "Error: Model size '${MODEL_SIZE}' not found in registry."
+    exit 1
+fi
+
+# Evaluate the output to set the Bash variables
+eval "$CONFIG_VARS"
+
+echo "Model Config Loaded for ${MODEL_SIZE}:"
+echo "  HIDDEN_SIZE: $HIDDEN_SIZE"
+echo "  FFN_HIDDEN_SIZE:    $FFN_HIDDEN_SIZE"
+echo "  NUM_LAYERS: $NUM_LAYERS"
+echo "  NUM_ATTN_HEADS: $NUM_ATTN_HEADS"
+echo "  EP_SIZE: $EP_SIZE"
+echo "  topk: $topk"
+echo "  SEQ_LEN: $SEQ_LEN"
+echo "  KV_HEADS: $KV_HEADS"
+# -------------------------------------------------------------------------------------------
+# ================================================== END of Model & Data Setup =============================================================
+
+
+# ================================================== Megatron Setup =============================================================
+GLOBAL_BATCH_SIZE=$(( NUM_BATCHES * BATCH_SIZE * (TOTAL_GPUS / PP_SIZE / MP_SIZE) ))
+echo "GLOBAL_BATCH_SIZE=$GLOBAL_BATCH_SIZE"
+
+# --- Static Training Parameters ---
+# -----------------------------------------------------------
+# 10B tokens 
+# DeepSeek-v2-16B 
+LR=4.2e-4
+MIN_LR=4.2e-5
+TRAIN_TOKENS=10000000000 
+WARMUP_TOKENS=1000000000         # 200M tokens 
+LR_DECAY_TOKENS=9000000000      # 9.8B = TRAIN_TOKENS - WARMUP_TOKENS
+# -----------------------------------------------------------
+EXIT_DURATION=30000000
+MLC=0.001
+MOE_TRAIN_CAP_FACTOR=1.0
+MOE_EVAL_CAP_FACTOR=1.0
+MOE_MIN_CAP=4
+MOE_DROP_TOKEN="true"
+CL_ENABLED="false"
+CL_START_SEQLEN=80
+CL_AVG_SEQLEN=$(( (CL_START_SEQLEN + SEQ_LEN) / 2 ))
+CL_TOKENS=60
+CL_TOKENS=$((CL_TOKENS * 1000000000))
+CL_STEP=$(( CL_TOKENS / (GLOBAL_BATCH_SIZE * CL_AVG_SEQLEN) ))
+LOG_INTERVAL=1
+EVAL_ITERS=0
+EVAL_INTERVAL=300
+SAVE_INTERVAL=60
+INIT_STD=0.014
+
+# --- Output and Data Configs ---
+current_time=$(date "+%Y.%m.%d-%H.%M.%S")
+host="${HOSTNAME}"
+NAME="gpt-${MODEL_SIZE}B-lr-${LR}-minlr-${MIN_LR}-bs-${GLOBAL_BATCH_SIZE}-gpus-${TOTAL_GPUS}-mp-${MP_SIZE}-pp-${PP_SIZE}-test"
+if [[ $EP_SIZE -gt 1 ]]; then
+    NAME="${NAME}-ep-${EP_SIZE}-mlc-${MLC}-cap-${MOE_TRAIN_CAP_FACTOR}-drop-${MOE_DROP_TOKEN}"
+fi
+if [ "${CL_ENABLED}" = "true" ]; then
+    NAME="${NAME}-cl-${CL_START_SEQLEN}-${CL_STEP}"
+fi
+
+OUTPUT_BASEPATH=$DIR/output
+mkdir -p "${OUTPUT_BASEPATH}/tensorboard/"
+mkdir -p "${OUTPUT_BASEPATH}/checkpoint/"
+mkdir -p "${OUTPUT_BASEPATH}/log/"
+TENSORBOARD_DIR="${OUTPUT_BASEPATH}/tensorboard/${NAME}_${host}_${current_time}"
+mkdir -p ${TENSORBOARD_DIR}
+
+# # --- Wandb (online; last-rank only) ---
+# # Setup before submitting:
+# #   1. Export your API key in your shell (or put it in ~/.netrc):
+# #        export WANDB_API_KEY=<your_key_from_https://wandb.ai/authorize>
+# #      The export is propagated to compute nodes via srun --export=ALL.
+# #   2. Frontier compute nodes reach the internet through the OLCF proxy;
+# #      the http(s)_proxy exports below are required for online mode to work.
+# # To disable wandb for a single run, set WANDB_DISABLED=true before sbatch.
+# export WANDB_MODE="${WANDB_MODE:-online}"
+# export WANDB_PROJECT="${WANDB_PROJECT:-DEBUG}"
+# export WANDB_ENTITY="${WANDB_ENTITY:-fill_in_your_identify}"
+# export WANDB_DIR="${WANDB_DIR:-${OUTPUT_BASEPATH}/wandb}"
+# export WANDB_NAME="${WANDB_NAME:-job${SLURM_JOB_ID}_${NAME}}"
+# export WANDB_GROUP="${WANDB_GROUP:-${MODEL_SIZE}_${MOE_TYPE}}"
+
+# mkdir -p "${WANDB_DIR}"
+
+# if [[ -z "${WANDB_API_KEY:-}" && ! -f "${HOME}/.netrc" \
+#       && "${WANDB_MODE}" != "disabled" && "${WANDB_DISABLED:-false}" != "true" ]]; then
+#     echo "WARNING: no WANDB_API_KEY and no ~/.netrc found; wandb online init will fail on the last rank."
+#     echo "         Either run \`wandb login\` once (writes ~/.netrc) or export WANDB_API_KEY=<key> before sbatch."
+# fi
+
+
+
+# --- Megatron & Deepspeed Options ---
+data_options=" \
+         --tokenizer-type GPT2BPETokenizer \
+         --vocab-file ${VOCAB_FILE} \
+         --merge-file ${MERGE_FILE} \
+         --data-path ${DATA_PATH}"
+
+megatron_options=" \
+        --moe-expert-parallel-size ${EP_PARALLEL_SIZE} \
+        --num-experts ${EP_SIZE} \
+        --moe-loss-coeff ${MLC} \
+        --moe-train-capacity-factor ${MOE_TRAIN_CAP_FACTOR} \
+        --moe-eval-capacity-factor ${MOE_EVAL_CAP_FACTOR} \
+        --moe-min-capacity ${MOE_MIN_CAP} \
+        --override-opt_param-scheduler \
+        --adam-beta1 0.9 \
+        --adam-beta2 0.95 \
+        --tensor-model-parallel-size ${MP_SIZE} \
+        --init-method-std ${INIT_STD} \
+        --lr-decay-tokens ${LR_DECAY_TOKENS} \
+        --lr-warmup-tokens ${WARMUP_TOKENS} \
+        --micro-batch-size ${BATCH_SIZE} \
+        --exit-duration-in-mins ${EXIT_DURATION} \
+        --global-batch-size ${GLOBAL_BATCH_SIZE} \
+        --num-layers ${NUM_LAYERS} \
+        --hidden-size ${HIDDEN_SIZE} \
+        --ffn-hidden-size ${FFN_HIDDEN_SIZE} \
+        --num-attention-heads ${NUM_ATTN_HEADS} \
+        --seq-length ${SEQ_LEN} \
+        --max-position-embeddings ${SEQ_LEN} \
+        --train-tokens ${TRAIN_TOKENS} \
+        --train-iters ${TRAIN_ITERS} \
+        --lr ${LR} \
+        --min-lr ${MIN_LR} \
+        --lr-decay-style cosine \
+        --split 98,2,0 \
+        --log-interval ${LOG_INTERVAL} \
+        --eval-interval ${EVAL_INTERVAL} \
+        --eval-iters ${EVAL_ITERS} \
+        --save-interval ${SAVE_INTERVAL} \
+        --weight-decay 0.1 \
+        --clip-grad 1.0 \
+        --hysteresis 2 \
+        --num-workers 0 \
+        --bf16 \
+        --tensorboard-queue-size 1 \
+        --log-timers-to-tensorboard \
+        --log-batch-size-to-tensorboard \
+        --log-validation-ppl-to-tensorboard \
+        --tensorboard-dir ${TENSORBOARD_DIR} \
+        --moe-train-capacity-factor 1.25 \
+	    --expert-interval 1 \
+	    --topk $topk \
+        --use-flash-attn-v2 \
+        --adam-eps 1e-8 \
+        --seed 1000 \
+	--use-rotary-position-embeddings \
+        --using-torchrun"
+    # --using-torchrun \
+
+        # --save ${CHECKPOINT_PATH}\
+        # --load ${LOAD_CHECKPOINT_PATH}\
+        # --save-interval ${SAVE_INTERVAL} \
+        
+        
+# --- Conditional Logic ---
+# Set DeepSpeed flags and other settings based on whether this is a PP run.
+if [[ ${PP_SIZE} -gt 1 ]]; then
+    WALL_CLOCK_BREAKDOWN="false"
+    export WALL_CLOCK_BREAKDOWN="false"
+else
+    
+    # If enabling profiling caches 
+    if [[ "$COLLECT_PROFILING_CACHE" == "true" ]]; then
+        WALL_CLOCK_BREAKDOWN="true"
+        export WALL_CLOCK_BREAKDOWN="true"
+    else 
+        WALL_CLOCK_BREAKDOWN="false"
+        export WALL_CLOCK_BREAKDOWN="false"
+        # WALL_CLOCK_BREAKDOWN="true"
+        # export WALL_CLOCK_BREAKDOWN="true"
+    fi 
+fi
+
+if [[ "${MOE_TYPE}" == "X-MOE" ]]; then
+    megatron_options="${megatron_options} --use-uneven-all-to-all --use-pft --no-bias-gelu-fusion"
+elif [[ "${MOE_TYPE}" == "X-MOE-4D" ]]; then
+    megatron_options="${megatron_options} --use-uneven-all-to-all --use-pft --no-bias-gelu-fusion"
+
+elif [[ "${MOE_TYPE}" == "X-MOE-4D-GroupedGEMM-triton" ]]; then
+    megatron_options="${megatron_options} --use-uneven-all-to-all --use-pft --use-groupedGEMM --use-triton --no-bias-gelu-fusion"
+    export USE_TRITON_GROUPGEMM="True"
+
+elif [[ "${MOE_TYPE}" == "X-MOE-4D-GroupedGEMM-primus" ]]; then
+    export USE_AITER_GROUPGEMM=True 
+    megatron_options="${megatron_options} --use-uneven-all-to-all --use-pft --use-groupedGEMM --no-bias-gelu-fusion --disable-bias-linear"
+
+elif [[ "${MOE_TYPE}" == "TED-MOE" ]]; then
+    megatron_options="${megatron_options} --enable-expert-tensor-parallelism"
+
+elif [[ "${MOE_TYPE}" == "TUTEL-MOE" ]]; then
+    megatron_options="${megatron_options} --use-tutel"
+
+elif [[ "${MOE_TYPE}" == "DENSE" ]]; then
+    megatron_options="${megatron_options} --num-key-value-heads ${KV_HEADS} --swiglu  --normalization rmsnorm --disable-bias-linear --no-bias-gelu-fusion  --untie-embeddings-and-output-weights"
+fi
+# Turn off to 0, on to 1
+export LAYER_TIMING=0
+export LAYER_TIMING_TARGETS=0
+
+if [ "${ACTIVATION_CHECKPOINT}" = "true" ]; then
+    megatron_options="${megatron_options} --checkpoint-activations"
+    megatron_options="${megatron_options} --checkpoint-num-layers $CHECKPOINT_NUM_LAYERS"
+fi
+if [[ $EP_SIZE -gt 1 ]]; then
+    megatron_options="${megatron_options} --create-moe-param-group"
+fi
+if [ "${MOE_DROP_TOKEN}" = "false" ]; then
+    megatron_options="${megatron_options} --disable-moe-token-dropping"
+fi
+# ================================================== END of Megatron Setup =============================================================
+
+
+# ================================================== DeepSpeed Setup =============================================================
+# WALL_CLOCK_BREAKDOWN="false"
+template_json="../ds_config_gpt_TEMPLATE.json"
+# config_json="ds_config_gpt_Zero0_${NAME}.json"
+config_dir="temp_ds_json"
+# The rendered DeepSpeed json is per job: NAME carries GBS/lr/gpus/pp but not the micro-batch or
+# the job id, so two concurrent jobs of the same shape would share (and overwrite) one file and
+# one of them would silently train with the other's micro-batch size.
+config_json="${config_dir}/ds_config_gpt_Zero0_${NAME}_job${SLURM_JOB_ID}.json"
+# Create temp_ds_json directory if it doesn't exist
+mkdir -p "${config_dir}"
+
+sed "s/CONFIG_BATCH_SIZE/${GLOBAL_BATCH_SIZE}/" ${template_json} \
+    | sed "s/CONFIG_MBSIZE/${BATCH_SIZE}/" \
+    | sed "s/LOG_INTERVAL/${LOG_INTERVAL}/" \
+    | sed "s/ZERO_STAGE/{{ZERO}}/" \
+    | sed "s/PRESCALE_GRAD/false/" \
+    | sed "s/CONFIG_FP16_ENABLED/false/" \
+    | sed "s/CONFIG_BF16_ENABLED/true/" \
+    | sed "s/CONFIG_CL_ENABLED/${CL_ENABLED}/" \
+    | sed "s/CONFIG_CL_MIN/${CL_START_SEQLEN}/" \
+    | sed "s/CONFIG_CL_MAX/${SEQ_LEN}/" \
+    | sed "s/CONFIG_CL_DURATION/${CL_STEP}/" \
+    | sed "s/WALL_CLOCK_BREAKDOWN/${WALL_CLOCK_BREAKDOWN}/" \
+    > ${config_json}
+
+deepspeed_options=" --deepspeed --deepspeed_config ${config_json}"
+if [[ $PP_SIZE -gt 1 ]]; then
+    deepspeed_options=" ${deepspeed_options} --pipeline-model-parallel-size ${PP_SIZE}"
+else
+    deepspeed_options=" ${deepspeed_options} --no-pipeline-parallel"
+fi
+
+if [ "${ACTIVATION_CHECKPOINT}" = "true" ]; then
+    deepspeed_options="${deepspeed_options} --deepspeed-activation-checkpointing"
+fi
+# ================================================== END of DeepSpeed Setup =============================================================
+
+
+# ================================================== Setup Moving Cache to prevent IO =============================================================
+# Each node compiles its Triton kernels into a per-job cache in /tmp. To reuse
+# kernels compiled by earlier jobs, set XMOE4D_TRITON_CACHE to a directory of your
+# own that holds a Triton cache; it is copied to every node before training.
+PERSISTENT_TRITON_CACHE="${XMOE4D_TRITON_CACHE:-}"
+TMP_TRITON_DIR="/tmp/triton_cache_${SLURM_JOB_ID}"
+export TRITON_CACHE_DIR="${TMP_TRITON_DIR}"
+
+if [[ -z "${PERSISTENT_TRITON_CACHE}" || ! -d "${PERSISTENT_TRITON_CACHE}" ]]; then
+    echo "--- No XMOE4D_TRITON_CACHE directory: Triton kernels compile in the first iterations ---"
+elif [[ "${PROFILING_SKIP_CACHE_WARM}" != "1" ]]; then
+    echo "--- Warming Triton cache on all nodes at: $(date '+%F %T') ---"
+    srun -N ${NODES} -n ${NODES} --ntasks-per-node=1 \
+        bash cache_setup.sh ${PERSISTENT_TRITON_CACHE} ${TMP_TRITON_DIR}
+    echo "--- Cache warm done at: $(date '+%F %T') ---"
+else
+    echo "--- Profiling-cache-collection run: skipping Triton cache warm (TRITON_DISABLE_CACHE=1) ---"
+fi
+# ================================================== END of Setup Moving Cache =============================================================
+
+
+# ================================================== LUMI Global Env Var Setup =============================================================
+export CUDA_DEVICE_MAX_CONNECTIONS=1
+# RANK, LOCAL_RANK and WORLD_SIZE are set per task inside srun (below). Exporting them here, as the
+# Frontier template does, gives every task RANK=0. Network variables (NCCL_SOCKET_IFNAME, FI_*) are in lumi/env.sh.
+export MASTER_ADDR=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n 1)
+export MASTER_PORT=29500
+
+# Rank i of a node runs on the CPU chiplet (CCD) attached to GCD i; Megatron uses device = local rank.
+# Core 0 of each CCD is reserved by LUMI's low-noise mode, hence 7 cores per task (mask 0xfe..).
+CPU_BIND="mask_cpu:0xfe000000000000,0xfe00000000000000,0xfe0000,0xfe000000,0xfe,0xfe00,0xfe00000000,0xfe0000000000"
+
+echo "--- LUMI Distributed Training Setup ---"
+echo "MASTER_ADDR: ${MASTER_ADDR}  NCCL_SOCKET_IFNAME: ${NCCL_SOCKET_IFNAME}"
+echo "-----------------------------------------"
+
+
+# --- Other Script Variables ---
+current_time=$(date +%Y-%m-%d_%H-%M-%S)
+# export OMP_NUM_THREADS=2
+# export TRITON_PTXAS_NUM_WORKERS=4
+export TRITON_PTXAS_NUM_WORKERS=1
+export OMP_NUM_THREADS=1
+export NCCL_TIMEOUT=1200
+export NCCL_TIMEOUT_MS=1200000
+export TORCH_NCCL_BLOCKING_WAIT=1
+
+# help exit the program if nccl hang 
+export TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+export NCCL_ASYNC_ERROR_HANDLING=1
+
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+
+export NCCL_DEBUG=INFO
+# export NCCL_DEBUG_SUBSYS=INIT,NET,GRAPH
+# export NCCL_NET=ofi               # FAILS the run if OFI plugin can't load (vs silent fallback)
+# export NCCL_NET_PLUGIN=ofi        # belt-and-suspenders for older RCCL builds
+
+# export NCCL_P2P_DISABLE=1
+# ================================================== END of LUMI Global Env Var Setup =============================================================
+
+
+# ================================================== Nodes Connection Check =============================================================
+# --- Final srun Launch Command ---
+gpus_per_node=$(( TOTAL_GPUS / NODES ))
+LOG_FILE="logs/n${TOTAL_GPUS}-gbs${GLOBAL_BATCH_SIZE}-${MOE_TYPE}-${RUN_TYPE}.log"
+
+echo "--- Running Environment Diagnostic ---"
+echo "--- Script started at: $(date '+%F %T') ---"
+srun -N ${NODES} -n ${TOTAL_GPUS} -c7 --cpu-bind=${CPU_BIND} --ntasks-per-node=${gpus_per_node} --gpus-per-node=${gpus_per_node} \
+    bash -c 'if [[ $SLURM_LOCALID -eq 0 || $SLURM_PROCID -lt 8 ]]; then
+                 echo "rank $SLURM_PROCID local $SLURM_LOCALID on $(hostname): cpus $(taskset -cp $$ | cut -d: -f2) ROCR_VISIBLE_DEVICES=${ROCR_VISIBLE_DEVICES:-unset}"
+             fi' | sort -n -k2
+
+echo "--- Diagnostic done at: $(date '+%F %T') ---"
+
+# ================================================== END of Nodes Connection Check =============================================================
+
+
+
+# ================================================== TIMEOUT-SAFE ANALYSIS (added) =============================================================
+# CHANGE LOG — Approach A: run the log analysis even when the job hits its SLURM walltime.
+#   1. Header: added `#SBATCH --signal=B:USR1@180` (SLURM signals this batch shell 180s before the wall).
+#   2. Refactored the end-of-script analysis block into run_analysis() below (guarded to run at most once).
+#   3. on_timeout() (SIGUSR1 handler) stops training so rank logs flush, then runs run_analysis while time remains.
+#   4. Training srun is now backgrounded and `wait`ed on by PID (Launch section) so this trap can interrupt it.
+#      The monitor (backgrounded above) and its `trap ... EXIT` cleanup are UNCHANGED.
+_ANALYSIS_DONE=0
+run_analysis() {
+    [ "${_ANALYSIS_DONE}" -eq 1 ] && return 0     # run at most once (timeout OR normal completion)
+    _ANALYSIS_DONE=1
+
+    echo "--- Starting Log Analysis ---"
+
+    # 1. Define Paths
+    LAST_RANK=$(( TOTAL_GPUS - 1 ))
+    RANK_LOG_FILE="${JOB_DIR}/rank_${LAST_RANK}.log"
+    RANK_LOG_FILE_2="${JOB_DIR}/rank_0.log"
+    SLURM_LOG_FILE="${JOB_DIR}/a-xmoe-${RUN_TYPE}-${SLURM_JOB_ID}.o"
+
+    # 2. Define the Merged Log Path (Keeping it permanent)
+    MERGED_LOG="${JOB_DIR}/full_run.log"
+
+    # 3. Wait a moment for file system sync
+    sleep 5
+
+    # 4. Create the Merged Log
+    #    First: Put the SLURM output (Config, Memory Stats, Env Vars)
+    if [ -f "${SLURM_LOG_FILE}" ]; then
+        cat "${SLURM_LOG_FILE}" > "${MERGED_LOG}"
+    else
+        echo "Warning: SLURM .o file not found at ${SLURM_LOG_FILE}" > "${MERGED_LOG}"
+    fi
+
+    #    Separator
+    echo -e "\n\n==========================================================\n" >> "${MERGED_LOG}"
+    echo -e "--- RANK ${LAST_RANK} METRICS (LOSS/TFLOPS) BELOW ---\n" >> "${MERGED_LOG}"
+    echo -e "==========================================================\n" >> "${MERGED_LOG}"
+
+    #    Second: Append the Rank Log (Loss, TFLOPS, Timers)
+    if [ -f "${RANK_LOG_FILE_2}" ]; then
+        cat "${RANK_LOG_FILE_2}" >> "${MERGED_LOG}"
+    else
+        echo "Error: Rank log file not found at ${RANK_LOG_FILE_2}" >> "${MERGED_LOG}"
+    fi
+    if [ -f "${RANK_LOG_FILE}" ]; then
+        cat "${RANK_LOG_FILE}" >> "${MERGED_LOG}"
+    else
+        echo "Error: Rank log file not found at ${RANK_LOG_FILE}" >> "${MERGED_LOG}"
+    fi
+
+    echo "Merged log saved to: ${MERGED_LOG}"
+
+    # 5. Run Analysis on the MERGED file
+    #    The script will now find "Peak Memory" (from top) and "lm loss" (from bottom)
+    $XRUN python ../utils/analyze_log.py \
+            --warmup_steps ${ANALYZE_WARMUP:-10} \
+            "${MERGED_LOG}" \
+            --iterations $TRAIN_ITERS \
+            --nodes $NODES \
+            --gpus_per_node $gpus_per_node \
+            --pp $PP_SIZE \
+            --ep $EP_PARALLEL_SIZE \
+            --dp $(( TOTAL_GPUS / PP_SIZE / MP_SIZE )) \
+            --tp $MP_SIZE \
+            --gbs $GLOBAL_BATCH_SIZE \
+            --mbs $BATCH_SIZE \
+            --slurm_job_id $SLURM_JOB_ID \
+            --seqlen $SEQ_LEN \
+            --num_layers $NUM_LAYERS \
+            --num_experts $EP_SIZE \
+            --expert_dim $FFN_HIDDEN_SIZE \
+            --topk $topk \
+            --hidden_dim $HIDDEN_SIZE \
+            --moe_type $MOE_TYPE \
+            --model_size $MODEL_SIZE \
+            --activation_checkpointing $ACTIVATION_CHECKPOINT \
+            --checkpoint_interval $CHECKPOINT_NUM_LAYERS \
+            --dynamic_checkpoint $DYNAMIC_CHECKPOINT \
+            --uneven_pp $UNEVEN_PP \
+            --zero $ZERO_STAGE ${ANALYZE_LOG_PROFILING_FLAG} >> "${MERGED_LOG}"
+
+    $XRUN python ../utils/analyze_memory.py "${MERGED_LOG}" #>> "${MERGED_LOG}"
+
+    echo "Analysis Complete. Full log: ${MERGED_LOG}"
+}
+
+# [TIMEOUT-SAFE ANALYSIS — added] SIGUSR1 handler: fired ~180s before the walltime. Stop the
+# training step so its rank_*.log flush, then run the analysis while time remains.
+on_timeout() {
+    echo "[timeout-guard] SIGUSR1 received ~180s before walltime — stopping training and running analysis early."
+    if [ -n "${TRAIN_PID:-}" ]; then
+        kill -TERM "${TRAIN_PID}" 2>/dev/null || true
+        sleep 10                                  # give ranks a moment to flush rank_*.log
+        wait "${TRAIN_PID}" 2>/dev/null || true
+    fi
+    run_analysis
+    exit 0
+}
+trap on_timeout USR1
+# ================================================== END TIMEOUT-SAFE ANALYSIS =============================================================
+
+
+# ================================================== Launch X-MoE-4D Training =============================================================
+# Profiling-cache runs (COLLECT_PROFILING_CACHE=true) record ONLY the per-module timers
+# (WALL_CLOCK_BREAKDOWN=true, set in the Conditional Logic section); analyze_log.py
+# --profiling turns those into planner_profiling_cache/. Force the kineto trace
+# (traces.json) and the CUDA memory snapshot (.pickle) OFF for that path regardless of the
+# manual toggles below — they are unrelated to the timing cache and only add IO/overhead.
+# For NORMAL runs (COLLECT_PROFILING_CACHE=false) uncomment the toggles below to capture them.
+if [[ "$COLLECT_PROFILING_CACHE" == "true" ]]; then
+    export to_profile="False"
+    export profile_memory="False"
+else
+    export to_profile="False"
+    export profile_memory="False"
+    # # Turn on profiling trace.json, memory.pkl 
+    # export to_profile="True"
+    # export profile_memory="True"
+fi
+# export mem_snapshot_ranks="all"          # which ranks dump a memory .pickle: "all", "0", or "0,8,16,..."
+# export mem_snapshot_after_steps="3"    # dump after N warm steps (default 3; needs train_iters > N)
+
+
+export profile_dir="${JOB_DIR}/torch_profile"
+
+planner_mode="{{RUN_PLANNER}}"
+
+# Validate planner mode — default to false if unrecognized
+if [[ "$planner_mode" != "true" && "$planner_mode" != "true-membal" ]]; then
+    planner_mode="false"
+fi
+
+# --- Planner memory reserve, in BINARY GiB -----------------------------------
+# The planner budget is now derived as (detected total GPU memory - headroom)
+# instead of a hardcoded 61.5, so it adapts to the GPU it runs on. The reserve
+# covers what the analytic memory model does NOT account for: the HIP context,
+# RCCL buffers, hipBLASLt/Triton/aiter scratch, and caching-allocator block
+# rounding (reserved >= allocated).
+#
+# MEASURED on MI250X/MI210: total_memory = 68702699520 B = 63.984375 GiB (NOT a
+# round 64). 63.984375 - 2.484375 = 61.500000 exactly — i.e. this reproduces the
+# 61.5 GiB limit that was previously hardcoded, so Frontier plans are UNCHANGED.
+# (A round 2.5 would give 61.484 — 16 MiB tighter — and could in principle flip a
+#  marginal stage to OOM at the largest scales.)
+PLANNER_MEMORY_HEADROOM_GB="${PLANNER_MEMORY_HEADROOM_GB:-2.484375}"
+
+
+echo "Before launching srun python python ../pretrain_gpt_deepspeed.py"
+echo "--- Script started at: $(date '+%F %T') ---"
+
+# [TIMEOUT-SAFE ANALYSIS — changed] Training srun is now BACKGROUNDED (trailing `&`) and we
+# `wait` on its specific PID, so the SIGUSR1 trap (on_timeout) can interrupt the wait. A bare
+# `wait` would ALSO block on the backgrounded monitor (which runs until killed) → hang — hence
+# the explicit "${TRAIN_PID}". The srun command itself is otherwise identical to before.
+srun -N ${NODES} -n ${TOTAL_GPUS} -c7 --cpu-bind=${CPU_BIND} \
+     --ntasks-per-node=${gpus_per_node} \
+     --gpus-per-node=${gpus_per_node} \
+     --kill-on-bad-exit=1 \
+     --export=ALL \
+     bash -c "
+     export RANK=\$SLURM_PROCID LOCAL_RANK=\$SLURM_LOCALID WORLD_SIZE=\$SLURM_NTASKS LOCAL_WORLD_SIZE=${gpus_per_node}
+     $XRUN python ../ELM_PP_launch.py \
+        --run-planner ${planner_mode} \
+        --planner-profile-dir ./planner_profiling_cache \
+        --planner-memory-headroom-gb ${PLANNER_MEMORY_HEADROOM_GB} \
+        ${megatron_options} \
+        ${data_options} \
+        ${deepspeed_options} \
+        --master-addr=$MASTER_ADDR \
+        --zero-stage {{ZERO}} \
+        > ${JOB_DIR}/rank_\${SLURM_PROCID}.log" &
+TRAIN_PID=$!
+wait "${TRAIN_PID}"     # [added] SIGUSR1 (approaching walltime) interrupts this; normal finish falls through
+# ================================================== END of Launch X-MoE-4D Training =============================================================
+
+
+
+# ================================================== Start Run Analysis =============================================================
+# [TIMEOUT-SAFE ANALYSIS — moved] The analysis logic that used to run inline here now lives in
+# run_analysis() (defined above the training launch) and is invoked from BOTH:
+#   (a) the normal-completion path — this call, reached after `wait "${TRAIN_PID}"`; and
+#   (b) the SIGUSR1 timeout handler on_timeout() — see the trap and `#SBATCH --signal=B:USR1@180`.
+# The _ANALYSIS_DONE guard ensures it executes exactly once.
+run_analysis
+# ================================================== END of Run Analysis =============================================================
