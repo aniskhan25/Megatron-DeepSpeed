@@ -96,7 +96,10 @@ fi
 
 # --- LUMI: container environment. lumi/env.sh sets XMOE_SIF, XMOE_VENV, the network and cache variables;
 # every python below runs inside the container through lumi/xrun. ---
-source "${XMOE_REPO:?source lumi/env.sh in the submitting shell first}/lumi/env.sh"
+# Jobs submitted through FirecREST do not inherit the submitting shell, so find the repo from the submit
+# directory (scripts-lumi) when XMOE_REPO is not set.
+export XMOE_REPO="${XMOE_REPO:-$(cd "$SLURM_SUBMIT_DIR/../../.." && pwd)}"
+source "$XMOE_REPO/lumi/env.sh"
 XRUN="$XMOE_REPO/lumi/xrun"
 echo "CONTAINER: $XMOE_SIF"
 echo "VENV: $XMOE_VENV"

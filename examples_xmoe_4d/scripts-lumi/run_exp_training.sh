@@ -234,10 +234,16 @@ render_and_submit() {
         -e "s/{{RUN_PLANNER}}/${RUN_PLANNER}/g" \
         -e "s/{{COLLECT_PROFILING_CACHE}}/${COLLECT_PROFILING_CACHE}/g" \
         -e "s/{{ZERO}}/${ZERO}/g" \
+        -e "s/\${ANALYZE_WARMUP:-10}/${ANALYZE_WARMUP:-10}/" \
         "$TEMPLATE_FILE" > "$temp_script"
 
-    sbatch "$temp_script"
-    sleep 1
+    # XMOE_RENDER_ONLY=1: write the job script and print its path, for submission through FirecREST.
+    if [ -n "${XMOE_RENDER_ONLY:-}" ]; then
+        echo "RENDERED $(pwd)/$temp_script"
+    else
+        sbatch "$temp_script"
+        sleep 1
+    fi
 }
 
 # ---------------------------------------------------------------------------
