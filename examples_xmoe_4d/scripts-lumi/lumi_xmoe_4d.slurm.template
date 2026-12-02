@@ -96,9 +96,9 @@ fi
 
 # --- LUMI: container environment. lumi/env.sh sets XMOE_SIF, XMOE_VENV, the network and cache variables;
 # every python below runs inside the container through lumi/xrun. ---
-# Jobs submitted through FirecREST do not inherit the submitting shell, so find the repo from the submit
-# directory (scripts-lumi) when XMOE_REPO is not set.
-export XMOE_REPO="${XMOE_REPO:-$(cd "$SLURM_SUBMIT_DIR/../../.." && pwd)}"
+# run_exp_training.sh writes the checkout path in at render time: jobs submitted through FirecREST do not
+# inherit the submitting shell, and their SLURM_SUBMIT_DIR is not the job's working directory.
+export XMOE_REPO="${XMOE_REPO:-{{XMOE_REPO}}}"
 source "$XMOE_REPO/lumi/env.sh"
 XRUN="$XMOE_REPO/lumi/xrun"
 echo "CONTAINER: $XMOE_SIF"
@@ -107,7 +107,7 @@ $XRUN which python
 
 
 JOB_DIR="logs/job_${SLURM_JOB_ID}_pp{{PP_SIZE}}_ep{{EP_PARALLEL_SIZE}}_{{MOE_TYPE}}_ckpt_{{ACTIVATION_CHECKPOINT}}_planner_{{RUN_PLANNER}}"
-echo "JOB_DIR: {JOB_DIR}"
+echo "JOB_DIR: ${JOB_DIR}"
 
 export DYNAMIC_CHECKPOINT=$DYNAMIC_CHECKPOINT
 export UNEVEN_PP=$UNEVEN_PP

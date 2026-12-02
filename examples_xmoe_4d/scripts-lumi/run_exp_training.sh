@@ -234,6 +234,7 @@ render_and_submit() {
         -e "s/{{RUN_PLANNER}}/${RUN_PLANNER}/g" \
         -e "s/{{COLLECT_PROFILING_CACHE}}/${COLLECT_PROFILING_CACHE}/g" \
         -e "s/{{ZERO}}/${ZERO}/g" \
+        -e "s|{{XMOE_REPO}}|${XMOE_REPO}|g" \
         -e "s/\${ANALYZE_WARMUP:-10}/${ANALYZE_WARMUP:-10}/" \
         "$TEMPLATE_FILE" > "$temp_script"
 
