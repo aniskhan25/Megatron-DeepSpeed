@@ -235,7 +235,7 @@ render_and_submit() {
         -e "s/{{COLLECT_PROFILING_CACHE}}/${COLLECT_PROFILING_CACHE}/g" \
         -e "s/{{ZERO}}/${ZERO}/g" \
         -e "s|{{XMOE_REPO}}|${XMOE_REPO}|g" \
-        -e "s/\${ANALYZE_WARMUP:-10}/${ANALYZE_WARMUP:-10}/" \
+        -e "s/\${ANALYZE_WARMUP:-10}/${ANALYZE_WARMUP:-$(( TRAIN_ITERS > 20 ? 10 : TRAIN_ITERS / 2 ))}/" \
         "$TEMPLATE_FILE" > "$temp_script"
 
     # XMOE_RENDER_ONLY=1: write the job script and print its path, for submission through FirecREST.
