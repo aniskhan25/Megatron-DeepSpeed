@@ -5,6 +5,7 @@
 # common/megatron/rotary_pos_embedding.py
 
 import importlib.util
+import os
 import torch
 
 from torch import einsum, nn
@@ -40,12 +41,22 @@ def _rotate_half(x):
     return torch.cat((-x2, x1), dim=-1)
 
 
+# XMOE_FUSED_ROPE=1 uses apex's fused kernel. On MI250X it gives the same output and gradient bit for bit and is
+# about 4x faster forward + backward (tests/xmoe/bench_attention.py). Off by default, so runs that reproduce the
+# paper keep the original code.
+_fused_rope = None
+if os.environ.get("XMOE_FUSED_ROPE") == "1":
+    from apex.transformer.functional import fused_apply_rotary_pos_emb as _fused_rope
+
+
 def apply_rotary_pos_emb(t, freqs):
     """
     input tensor t is of shape [seq_length, ..., dim]
     rotary positional embeding tensor freqs is of shape [seq_length, ..., dim]
     check https://kexue.fm/archives/8265 for detailed formulas
     """
+    if _fused_rope is not None and t.dim() == 4:
+        return _fused_rope(t, freqs)
     rot_dim = freqs.shape[-1]
     # ideally t_pass is empty so rotary pos embedding is applied to all tensor t
     t, t_pass = t[..., :rot_dim], t[..., rot_dim:]
