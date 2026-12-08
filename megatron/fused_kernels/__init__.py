@@ -41,6 +41,10 @@ def load(args):
     # Build path
     srcpath = pathlib.Path(__file__).parent.absolute()
     buildpath = srcpath / 'build'
+    # The build is tied to the torch it was compiled against; with several containers sharing one checkout, keep
+    # one build per container (lumi/env.sh sets TORCH_EXTENSIONS_DIR per image).
+    if os.environ.get('TORCH_EXTENSIONS_DIR'):
+        buildpath = pathlib.Path(os.environ['TORCH_EXTENSIONS_DIR']) / 'megatron_fused_kernels'
     _create_build_dir(buildpath)
 
     # Helper function to build the kernels.
@@ -115,7 +119,7 @@ def _get_cuda_bare_metal_version(cuda_dir):
 
 def _create_build_dir(buildpath):
     try:
-        os.mkdir(buildpath)
+        os.makedirs(buildpath, exist_ok=True)
     except OSError:
         if not os.path.isdir(buildpath):
             print(f"Creation of the build directory {buildpath} failed")
