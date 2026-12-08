@@ -101,7 +101,7 @@ GLOBAL_BATCH=1024
 
 # Walltime per run type (profiling only needs ~10 min).
 WALLTIME_TRAIN="0:30:00"
-WALLTIME_PROFILE="0:20:00"      # 10 min on Frontier; the 537B/1T layers and first compiles need more
+WALLTIME_PROFILE="${WALLTIME_PROFILE:-0:20:00}"   # 10 min on Frontier; the 63B layer at MBS 8 took 13 min on LUMI
 WALLTIME_VALIDATE="0:30:00"       # env warmup run — long enough to compile caches
 WALLTIME_LOSS_VALIDATE="1:00:00"  # convergence check
 

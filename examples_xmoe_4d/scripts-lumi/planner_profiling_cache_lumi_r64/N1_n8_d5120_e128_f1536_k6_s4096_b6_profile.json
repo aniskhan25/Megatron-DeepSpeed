@@ -1,0 +1,10 @@
+{
+    "avg_1st_a2a_per_layer": 9.6935,
+    "avg_experts_per_layer": 35.569,
+    "avg_2nd_a2a_per_layer": 10.64,
+    "avg_qkv_gemm": 36.292675,
+    "avg_attn_gemm": 33.74595,
+    "avg_out_gemm": 11.244175,
+    "fwd_gemm_time_per_layer": 116.8518,
+    "fwd_comm_time_per_layer": 20.3335
+}
